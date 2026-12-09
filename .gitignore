@@ -1,0 +1,13 @@
+# build output
+build/
+out/
+*.exe
+*.ppm
+imgui.ini
+.vs/
+.vscode/
+CMakeSettings.json
+
+# Big files from the course zip: copy them in locally (see README.md)
+*/assets/
+*/builder/external/
