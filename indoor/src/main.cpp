@@ -2,15 +2,17 @@
 // normal mapping and bloom.
 //
 // Frame overview (see renderFrame):
-//   1. geometryPass   : room + trice + emissive sphere -> G-buffer (GBuffer.h lists the layout)
-//   2. lightingPass   : Blinn-Phong (directional + point light) -> HDR target  (shaders/lighting.frag)
-//   3. bloom          : bright pass + ping-pong Gaussian blur                  (Bloom.cpp)
-//   4. compositePass  : HDR + bloom -> screen, or show one G-buffer            (shaders/composite.frag)
+//   0. shadowPasses   : directional shadow map + point light cube map         (Shadow.cpp)
+//   1. geometryPass   : room + trice + emissive sphere + area light quad -> G-buffer
+//   2. lightingPass   : Blinn-Phong + shadows + area light + toon -> HDR      (shaders/lighting.frag)
+//   3. volumetric     : occlusion mask + radial scatter                        (Volumetric.cpp)
+//   4. bloom          : bright pass + ping-pong Gaussian blur                  (Bloom.cpp)
+//   5. compositePass  : HDR + bloom + volumetric -> LDR target                 (shaders/composite.frag)
+//   6. nprEdgePass    : Sobel contour lines                                    (shaders/npr_edge.frag)
+//   7. presentPass    : FXAA (or plain copy) -> screen                         (shaders/fxaa.frag)
 //
 // Where teammates plug in:
-//   - Shadows (directional / point): fill the hooks in shaders/lighting.frag, render shadow maps
-//     before lightingPass and bind them in lightingPass.
-//   - Screen-space effects (SSAO, SSR, NPR, FXAA): read the G-buffer textures (g_gbuffer.*)
+//   - Screen-space effects (SSAO, SSR): read the G-buffer textures (g_gbuffer.*)
 //     and/or g_hdr.color, add a pass between lightingPass and compositePass.
 
 #define _CRT_SECURE_NO_WARNINGS
@@ -35,6 +37,9 @@
 #include "GBuffer.h"
 #include "GLUtil.h"
 #include "Model.h"
+#include "ScreenSpace.h"
+#include "Shadow.h"
+#include "Volumetric.h"
 
 // ============================================================================
 // Settings (all editable from ImGui)
@@ -48,11 +53,19 @@ enum DisplayMode {
     DISPLAY_SPECULAR,
     DISPLAY_EMISSIVE,
     DISPLAY_BLOOM,
+    DISPLAY_DIR_SHADOW_MAP,
+    DISPLAY_VOL_OCCLUSION,
+    DISPLAY_VOL_SCATTER,
+    DISPLAY_SSAO,
+    DISPLAY_SSR,
 };
 static const char* kDisplayModeNames[] = {
     "Final", "G-buffer: world position", "G-buffer: world normal", "G-buffer: ambient",
     "G-buffer: diffuse", "G-buffer: specular", "G-buffer: emissive", "Bloom (blurred)",
+    "Directional shadow map", "Volumetric: occlusion", "Volumetric: scattering",
+    "SSAO", "SSR: reflections only",
 };
+static const char* kEdgeModeNames[] = {"None", "Objects only (G-buffer)", "Final result (color)"};
 
 struct Settings {
     int displayMode = DISPLAY_FINAL;
@@ -80,6 +93,49 @@ struct Settings {
     // Bloom
     bool bloomEnabled = true;
 
+    bool dirShadowEnabled = true;
+    float dirShadowRange = 5.0f;
+    float dirShadowNear = 0.1f;
+    float dirShadowFar = 10.0f;
+    float dirShadowBias = 0.005f;
+    float dirShadowNormalOffset = 0.01f;
+    int dirShadowPCF = 2;
+
+    bool pointShadowEnabled = true;
+    float pointShadowNear = 0.22f;
+    float pointShadowFar = 10.0f;
+    float pointShadowBias = 0.03f;
+
+    bool areaLightEnabled = true;
+    glm::vec3 areaPos{1.0f, 0.5f, -0.5f};
+    glm::vec3 areaRotation{90.0f, 0.0f, 0.0f};
+    glm::vec2 areaSize{0.6f, 1.0f};
+    glm::vec3 areaColor{0.8f, 0.6f, 0.0f};
+    float areaIntensity = 3.0f;
+
+    bool volumetricEnabled = true;
+    bool volumetricFollowDirLight = true;
+    glm::vec3 volumetricLightPos{-2.845f * 5.0f, 2.028f * 2.5f, -1.293f * 5.0f};
+
+    bool ssaoEnabled = true;
+    bool ssaoAllLights = false;
+    bool ssrEnabled = true;
+
+    bool nprEnabled = false;
+    bool nprCelShading = true;
+    int nprToonSteps = 3;
+    int nprEdgeMode = 1;
+    float nprEdgeThickness = 1.0f;
+    float nprDepthThreshold = 0.1f;
+    float nprNormalThreshold = 0.8f;
+    float nprLumaThreshold = 0.3f;
+
+    bool fxaaEnabled = true;
+    bool fxaaShowEdges = false;
+    float fxaaEdgeMin = 0.0312f;
+    float fxaaEdgeMax = 0.125f;
+    float fxaaSubpixel = 0.75f;
+
     // Output
     bool toneMapping = false;
     float exposure = 1.0f;
@@ -99,16 +155,31 @@ static Camera g_camera;
 static Model g_room;
 static Model g_trice;
 static Model g_sphere;
+static Model g_quad;
 static const glm::vec3 kTricePosition{2.05f, 0.628725f, -1.9f};
 static const float kTriceScale = 0.001f;
+static const int kShadowResolution = 1024;
 
 static GBuffer g_gbuffer;
 static ColorTarget g_hdr; // lit HDR scene (shares the G-buffer depth)
 static Bloom g_bloom;
+static DirShadowMap g_dirShadow;
+static CubeShadowMap g_pointShadow;
+static Volumetric g_volumetric;
+static Ssao g_ssao;
+static Ssr g_ssr;
+static ColorTarget g_ldr[2];
 
 static Program g_geometryProgram;
 static Program g_lightingProgram;
 static Program g_compositeProgram;
+static Program g_shadowDirProgram;
+static Program g_shadowCubeProgram;
+static Program g_nprProgram;
+static Program g_fxaaProgram;
+
+static bool g_dirShadowDirty = true;
+static bool g_pointShadowDirty = true;
 
 static int g_width = 0, g_height = 0;
 
@@ -135,6 +206,14 @@ static bool loadShaders() {
     ok = g_lightingProgram.load("shaders/fullscreen.vert", "shaders/lighting.frag") && ok;
     ok = g_compositeProgram.load("shaders/fullscreen.vert", "shaders/composite.frag") && ok;
     ok = g_bloom.init() && ok;
+    ok = g_shadowDirProgram.load("shaders/shadow.vert", "shaders/shadow_dir.frag") && ok;
+    ok = g_shadowCubeProgram.load("shaders/shadow.vert", "shaders/shadow_cube.frag") && ok;
+    ok = g_nprProgram.load("shaders/fullscreen.vert", "shaders/npr_edge.frag") && ok;
+    ok = g_fxaaProgram.load("shaders/fullscreen.vert", "shaders/fxaa.frag") && ok;
+    ok = g_volumetric.init() && ok;
+    ok = g_ssao.init() && ok;
+    ok = g_ssr.init() && ok;
+    g_dirShadowDirty = g_pointShadowDirty = true;
     return ok;
 }
 
@@ -149,6 +228,9 @@ static bool initScene() {
     g_trice.modelMatrix = glm::translate(glm::mat4(1.0f), kTricePosition) *
                           glm::scale(glm::mat4(1.0f), glm::vec3(kTriceScale));
     g_sphere = Model::makeSphere();
+    g_quad = Model::makeQuad();
+    g_dirShadow.init(kShadowResolution);
+    g_pointShadow.init(kShadowResolution);
     return true;
 }
 
@@ -160,6 +242,11 @@ static void resizeTargets(int w, int h) {
     g_gbuffer.resize(w, h);
     g_hdr.resize(w, h, GL_RGBA16F, g_gbuffer.depth);
     g_bloom.resize(w, h);
+    g_volumetric.resize(w, h, g_gbuffer.depth);
+    g_ssao.resize(w, h);
+    g_ssr.resize(w, h);
+    g_ldr[0].resize(w, h, GL_RGBA8);
+    g_ldr[1].resize(w, h, GL_RGBA8);
 }
 
 // ============================================================================
@@ -184,6 +271,87 @@ static void drawModel(Program& p, const Model& model) {
     model.draw([&](const Material& m) { bindMaterial(p, m); });
 }
 
+template <class T> static bool changed(T& last, const T& now) {
+    if (last == now)
+        return false;
+    last = now;
+    return true;
+}
+
+static void drawCasters(Program& p) {
+    for (const Model* model : {&g_room, &g_trice}) {
+        p.set("uModel", model->modelMatrix);
+        model->draw([&](const Material& m) {
+            p.set("uAlphaCutout", m.alphaCutout && m.diffuseMap != 0);
+            p.setTexture("uDiffuseMap", 0, m.diffuseMap);
+        });
+    }
+}
+
+static glm::mat4 dirLightMatrix() {
+    return DirShadowMap::lightMatrix(g.dirLightPos, g.dirLightTarget, g.dirShadowRange,
+                                     g.dirShadowNear, g.dirShadowFar);
+}
+
+static void shadowPasses() {
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+
+    static glm::mat4 lastDir(0.0f);
+    if (g.dirLightEnabled && g.dirShadowEnabled) {
+        const glm::mat4 lightMatrix = dirLightMatrix();
+        if (changed(lastDir, lightMatrix) || g_dirShadowDirty) {
+            g_dirShadow.begin();
+            Program& p = g_shadowDirProgram;
+            p.use();
+            p.set("uViewProj", lightMatrix);
+            drawCasters(p);
+            g_dirShadow.end();
+            g_dirShadowDirty = false;
+        }
+    }
+
+    static glm::vec3 lastPointPos(0.0f);
+    static glm::vec2 lastPointRange(0.0f);
+    if (g.pointLightEnabled && g.pointShadowEnabled) {
+        const bool moved = changed(lastPointPos, g.pointLightPos);
+        const bool resized = changed(lastPointRange, glm::vec2(g.pointShadowNear, g.pointShadowFar));
+        if (moved || resized || g_pointShadowDirty) {
+            Program& p = g_shadowCubeProgram;
+            p.use();
+            p.set("uLightPos", g.pointLightPos);
+            p.set("uFar", g.pointShadowFar);
+            for (int face = 0; face < 6; face++) {
+                g_pointShadow.beginFace(face);
+                p.set("uViewProj", CubeShadowMap::faceMatrix(face, g.pointLightPos,
+                                                             g.pointShadowNear, g.pointShadowFar));
+                drawCasters(p);
+            }
+            g_pointShadow.end();
+            g_pointShadowDirty = false;
+        }
+    }
+}
+
+struct AreaFrame {
+    glm::vec3 right, up, normal;
+    glm::mat4 model;
+};
+
+static AreaFrame areaFrame() {
+    const glm::vec3 r = glm::radians(g.areaRotation);
+    const glm::mat4 rot = glm::rotate(glm::mat4(1.0f), r.x, glm::vec3(0, 1, 0)) *
+                          glm::rotate(glm::mat4(1.0f), r.y, glm::vec3(1, 0, 0)) *
+                          glm::rotate(glm::mat4(1.0f), r.z, glm::vec3(0, 0, 1));
+    AreaFrame f;
+    f.right = glm::normalize(glm::vec3(rot * glm::vec4(1, 0, 0, 0)));
+    f.up = glm::normalize(glm::vec3(rot * glm::vec4(0, 1, 0, 0)));
+    f.normal = glm::normalize(glm::vec3(rot * glm::vec4(0, 0, 1, 0)));
+    f.model = glm::translate(glm::mat4(1.0f), g.areaPos) * rot *
+              glm::scale(glm::mat4(1.0f), glm::vec3(g.areaSize, 1.0f));
+    return f;
+}
+
 static void geometryPass(const glm::mat4& view, const glm::mat4& proj) {
     g_gbuffer.bindForWriting();
     glEnable(GL_DEPTH_TEST);
@@ -198,6 +366,7 @@ static void geometryPass(const glm::mat4& view, const glm::mat4& proj) {
     p.set("uView", view);
     p.set("uProj", proj);
     p.set("uNormalMappingEnabled", g.normalMapping);
+    p.set("uEmissiveFrontOnly", false);
 
     drawModel(p, g_room);
     drawModel(p, g_trice);
@@ -219,6 +388,24 @@ static void geometryPass(const glm::mat4& view, const glm::mat4& proj) {
             p.set("uHasNormalMap", false);
         });
     }
+
+    if (g.areaLightEnabled) {
+        const AreaFrame f = areaFrame();
+        p.set("uModel", f.model);
+        p.set("uNormalMatrix", glm::transpose(glm::inverse(glm::mat3(f.model))));
+        p.set("uEmissiveFrontOnly", true);
+        g_quad.draw([&](const Material&) {
+            p.set("uKa", glm::vec3(0.0f));
+            p.set("uKd", glm::vec3(0.05f));
+            p.set("uKs", glm::vec3(0.0f));
+            p.set("uNs", 1.0f);
+            p.set("uEmissive", g.areaColor * g.areaIntensity);
+            p.set("uHasDiffuseMap", false);
+            p.set("uAlphaCutout", false);
+            p.set("uHasNormalMap", false);
+        });
+        p.set("uEmissiveFrontOnly", false);
+    }
 }
 
 static void bindGBuffer(Program& p) {
@@ -230,7 +417,7 @@ static void bindGBuffer(Program& p) {
     p.setTexture("gEmissive", 5, g_gbuffer.emissive);
 }
 
-static void lightingPass() {
+static void lightingPass(GLuint ssaoTexture) {
     g_hdr.bind();
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
@@ -254,30 +441,117 @@ static void lightingPass() {
     p.set("uPointLightColor", g.pointLightColor);
     p.set("uPointLightAtten", g.pointLightAtten);
 
+    p.set("uDirShadowEnabled", g.dirShadowEnabled);
+    p.setTexture("uDirShadowMap", 6, g_dirShadow.depth);
+    p.set("uLightSpaceMatrix", dirLightMatrix());
+    p.set("uDirShadowBias", g.dirShadowBias);
+    p.set("uDirShadowNormalOffset", g.dirShadowNormalOffset);
+    p.set("uDirShadowPCF", g.dirShadowPCF);
+
+    p.set("uPointShadowEnabled", g.pointShadowEnabled);
+    p.setTexture("uPointShadowMap", 7, g_pointShadow.cube, GL_TEXTURE_CUBE_MAP);
+    p.set("uPointShadowFar", g.pointShadowFar);
+    p.set("uPointShadowBias", g.pointShadowBias);
+
+    const AreaFrame area = areaFrame();
+    p.set("uAreaLightEnabled", g.areaLightEnabled);
+    p.set("uAreaCenter", g.areaPos);
+    p.set("uAreaRight", area.right);
+    p.set("uAreaUp", area.up);
+    p.set("uAreaNormal", area.normal);
+    p.set("uAreaHalfSize", g.areaSize * 0.5f);
+    p.set("uAreaColor", g.areaColor * g.areaIntensity);
+
+    p.set("uToonShading", g.nprEnabled && g.nprCelShading);
+    p.set("uToonSteps", g.nprToonSteps);
+
+    p.set("uSsaoEnabled", g.ssaoEnabled && ssaoTexture != 0);
+    p.set("uSsaoAllLights", g.ssaoEnabled && ssaoTexture != 0 && g.ssaoAllLights);
+    p.setTexture("uSsao", 8, ssaoTexture);
+
     glutil::drawFullscreenTriangle();
+    glActiveTexture(GL_TEXTURE7);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+    glActiveTexture(GL_TEXTURE0);
 
     glDepthMask(GL_TRUE);
     glEnable(GL_DEPTH_TEST);
 }
 
-static void compositePass(GLuint bloomTexture, int screenW, int screenH) {
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glViewport(0, 0, screenW, screenH);
+static GLuint volumetricPass(const glm::mat4& view, const glm::mat4& proj) {
+    if (g.volumetricFollowDirLight)
+        g.volumetricLightPos = g.dirLightPos * glm::vec3(5.0f, 2.5f, 5.0f);
+    return g_volumetric.apply(g_gbuffer.position, g_sphere, g.volumetricLightPos, g_camera.eye, view,
+                              proj);
+}
+
+static void compositePass(GLuint sceneTexture, GLuint bloomTexture, GLuint volumetricTexture,
+                          GLuint ssaoTexture) {
+    g_ldr[0].bind();
     glDisable(GL_DEPTH_TEST);
+
+    GLuint debugTexture = 0;
+    if (g.displayMode == DISPLAY_SSAO)
+        debugTexture = ssaoTexture;
+    else if (g.displayMode == DISPLAY_SSR)
+        debugTexture = sceneTexture;
+    if (g.displayMode == DISPLAY_DIR_SHADOW_MAP)
+        debugTexture = g_dirShadow.depth;
+    else if (g.displayMode == DISPLAY_VOL_OCCLUSION)
+        debugTexture = g_volumetric.occlusion.color;
+    else if (g.displayMode == DISPLAY_VOL_SCATTER)
+        debugTexture = volumetricTexture;
 
     Program& p = g_compositeProgram;
     p.use();
     p.set("uDisplayMode", g.displayMode);
     bindGBuffer(p);
-    p.setTexture("uScene", 6, g_hdr.color);
+    p.setTexture("uScene", 6, sceneTexture);
     p.setTexture("uBloom", 7, bloomTexture);
+    p.setTexture("uVolumetric", 8, volumetricTexture);
+    p.setTexture("uDebug", 9, debugTexture);
     p.set("uBloomEnabled", g.bloomEnabled);
     p.set("uBloomStrength", g_bloom.strength);
+    p.set("uVolumetricEnabled", g.volumetricEnabled && volumetricTexture != 0);
+    p.set("uVolumetricWeight", g_volumetric.sampleWeight);
     p.set("uToneMapping", g.toneMapping);
     p.set("uExposure", g.exposure);
     p.set("uGamma", g.gamma);
     glutil::drawFullscreenTriangle();
+}
 
+static GLuint nprEdgePass(GLuint input) {
+    if (!g.nprEnabled || g.nprEdgeMode == 0 || g.displayMode != DISPLAY_FINAL)
+        return input;
+    g_ldr[1].bind();
+    Program& p = g_nprProgram;
+    p.use();
+    p.setTexture("uImage", 0, input);
+    p.setTexture("gPosition", 1, g_gbuffer.position);
+    p.setTexture("gNormal", 2, g_gbuffer.normal);
+    p.set("uCameraPos", g_camera.eye);
+    p.set("uMode", g.nprEdgeMode);
+    p.set("uThickness", g.nprEdgeThickness);
+    p.set("uDepthThreshold", g.nprDepthThreshold);
+    p.set("uNormalThreshold", g.nprNormalThreshold);
+    p.set("uLumaThreshold", g.nprLumaThreshold);
+    p.set("uEdgeColor", glm::vec3(0.0f));
+    glutil::drawFullscreenTriangle();
+    return g_ldr[1].color;
+}
+
+static void presentPass(GLuint input, int screenW, int screenH) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, screenW, screenH);
+    Program& p = g_fxaaProgram;
+    p.use();
+    p.setTexture("uImage", 0, input);
+    p.set("uEnabled", g.fxaaEnabled);
+    p.set("uShowEdges", g.fxaaShowEdges);
+    p.set("uEdgeThresholdMin", g.fxaaEdgeMin);
+    p.set("uEdgeThresholdMax", g.fxaaEdgeMax);
+    p.set("uSubpixelQuality", g.fxaaSubpixel);
+    glutil::drawFullscreenTriangle();
     glEnable(GL_DEPTH_TEST);
 }
 
@@ -289,16 +563,30 @@ static void renderFrame(int w, int h) {
     const glm::mat4 view = g_camera.view();
     const glm::mat4 proj = g_camera.projection((float)w / (float)h);
 
+    shadowPasses();
     geometryPass(view, proj);
-    // TODO(B): shadow map passes go here (before lighting).
-    lightingPass();
-    // TODO: screen-space passes (SSAO / SSR / NPR) can go here, reading g_gbuffer and g_hdr.
+
+    GLuint ssaoTexture = 0;
+    if (g.ssaoEnabled || g.displayMode == DISPLAY_SSAO)
+        ssaoTexture = g_ssao.apply(g_gbuffer, view, proj);
+    lightingPass(ssaoTexture);
+
+    GLuint sceneTexture = g_hdr.color;
+    if (g.ssrEnabled || g.displayMode == DISPLAY_SSR) {
+        g_ssr.reflectionOnly = g.displayMode == DISPLAY_SSR;
+        sceneTexture = g_ssr.apply(g_gbuffer, g_hdr.color, view, proj);
+    }
+
+    GLuint volumetricTexture = 0;
+    if (g.volumetricEnabled || g.displayMode == DISPLAY_VOL_OCCLUSION ||
+        g.displayMode == DISPLAY_VOL_SCATTER)
+        volumetricTexture = volumetricPass(view, proj);
 
     GLuint bloomTexture = 0;
     if (g.bloomEnabled || g.displayMode == DISPLAY_BLOOM)
-        bloomTexture = g_bloom.apply(g_hdr.color);
-    compositePass(bloomTexture, w, h);
-    // TODO: FXAA can run on the composite output.
+        bloomTexture = g_bloom.apply(sceneTexture);
+    compositePass(sceneTexture, bloomTexture, volumetricTexture, ssaoTexture);
+    presentPass(nprEdgePass(g_ldr[0].color), w, h);
 }
 
 // ============================================================================
@@ -393,7 +681,88 @@ static void on_gui() {
         ImGui::SliderFloat("Bloom strength", &g_bloom.strength, 0.0f, 3.0f);
     }
 
-    // TODO(B / C): add your own CollapsingHeader sections here.
+    if (ImGui::CollapsingHeader("SSAO")) {
+        ImGui::Checkbox("Enable##ssao", &g.ssaoEnabled);
+        ImGui::Checkbox("Apply to all lights", &g.ssaoAllLights);
+        ImGui::SliderInt("Kernel size", &g_ssao.kernelSize, 1, 64);
+        ImGui::SliderFloat("Radius##ssao", &g_ssao.radius, 0.01f, 2.0f);
+        ImGui::SliderFloat("Bias##ssao", &g_ssao.bias, 0.0f, 0.2f, "%.3f");
+        ImGui::SliderFloat("Power##ssao", &g_ssao.power, 0.5f, 4.0f);
+    }
+
+    if (ImGui::CollapsingHeader("Screen space reflection")) {
+        ImGui::Checkbox("Enable##ssr", &g.ssrEnabled);
+        ImGui::Checkbox("Horizontal surfaces only", &g_ssr.horizontalOnly);
+        ImGui::SliderFloat("Strength##ssr", &g_ssr.strength, 0.0f, 1.0f);
+        ImGui::SliderFloat("Max distance", &g_ssr.maxDistance, 0.5f, 10.0f);
+        ImGui::SliderInt("Steps##ssr", &g_ssr.steps, 8, 256);
+        ImGui::SliderInt("Refine steps", &g_ssr.refineSteps, 0, 16);
+        ImGui::SliderFloat("Thickness", &g_ssr.thickness, 0.01f, 1.0f);
+    }
+
+    if (ImGui::CollapsingHeader("Directional light shadow")) {
+        ImGui::Checkbox("Enable##dirshadow", &g.dirShadowEnabled);
+        ImGui::DragFloat3("Light position##dirshadow", &g.dirLightPos.x, 0.01f);
+        ImGui::DragFloat3("Light look-at##dirshadow", &g.dirLightTarget.x, 0.01f);
+        ImGui::SliderFloat("Range", &g.dirShadowRange, 1.0f, 10.0f);
+        ImGui::SliderFloat("Near##dir", &g.dirShadowNear, 0.01f, 2.0f);
+        ImGui::SliderFloat("Far##dir", &g.dirShadowFar, 2.0f, 30.0f);
+        ImGui::SliderFloat("Bias##dir", &g.dirShadowBias, 0.0f, 0.05f, "%.4f");
+        ImGui::SliderFloat("Normal offset", &g.dirShadowNormalOffset, 0.0f, 0.05f, "%.4f");
+        ImGui::SliderInt("PCF radius", &g.dirShadowPCF, 0, 4);
+    }
+
+    if (ImGui::CollapsingHeader("Point light shadow")) {
+        ImGui::Checkbox("Enable##pointshadow", &g.pointShadowEnabled);
+        ImGui::DragFloat3("Point position##pointshadow", &g.pointLightPos.x, 0.01f);
+        ImGui::SliderFloat("Near##point", &g.pointShadowNear, 0.01f, 1.0f);
+        ImGui::SliderFloat("Far##point", &g.pointShadowFar, 1.0f, 30.0f);
+        ImGui::SliderFloat("Bias##point", &g.pointShadowBias, 0.0f, 0.2f, "%.3f");
+    }
+
+    if (ImGui::CollapsingHeader("Area light")) {
+        ImGui::Checkbox("Enable##area", &g.areaLightEnabled);
+        ImGui::DragFloat3("Position##area", &g.areaPos.x, 0.01f);
+        ImGui::DragFloat3("Yaw / pitch / roll", &g.areaRotation.x, 0.5f, -360.0f, 360.0f);
+        ImGui::DragFloat2("Size (w, h)", &g.areaSize.x, 0.01f, 0.01f, 5.0f);
+        ImGui::ColorEdit3("Color##area", &g.areaColor.x);
+        ImGui::SliderFloat("Intensity##area", &g.areaIntensity, 0.0f, 20.0f);
+    }
+
+    if (ImGui::CollapsingHeader("Volumetric light")) {
+        ImGui::Checkbox("Enable##vol", &g.volumetricEnabled);
+        ImGui::Checkbox("Follow directional light (x5, x2.5, x5)", &g.volumetricFollowDirLight);
+        ImGui::BeginDisabled(g.volumetricFollowDirLight);
+        ImGui::DragFloat3("Light position##vol", &g.volumetricLightPos.x, 0.05f);
+        ImGui::EndDisabled();
+        ImGui::SliderFloat("Sphere radius", &g_volumetric.sphereRadius, 0.1f, 5.0f);
+        ImGui::SliderInt("Samples", &g_volumetric.samples, 1, 256);
+        ImGui::SliderFloat("Exposure##vol", &g_volumetric.exposure, 0.0f, 1.0f, "%.4f");
+        ImGui::SliderFloat("Decay", &g_volumetric.decay, 0.8f, 1.0f, "%.5f");
+        ImGui::SliderFloat("Weight", &g_volumetric.weight, 0.0f, 2.0f, "%.5f");
+        ImGui::SliderFloat("Density", &g_volumetric.density, 0.0f, 2.0f, "%.4f");
+        ImGui::SliderFloat("Sample weight", &g_volumetric.sampleWeight, 0.0f, 2.0f);
+        ImGui::ColorEdit3("Background##vol", &g_volumetric.background.x);
+    }
+
+    if (ImGui::CollapsingHeader("NPR")) {
+        ImGui::Checkbox("Enable##npr", &g.nprEnabled);
+        ImGui::Checkbox("Cel (step) shading", &g.nprCelShading);
+        ImGui::SliderInt("Steps", &g.nprToonSteps, 1, 8);
+        ImGui::Combo("Edges", &g.nprEdgeMode, kEdgeModeNames, IM_ARRAYSIZE(kEdgeModeNames));
+        ImGui::SliderFloat("Line thickness", &g.nprEdgeThickness, 0.5f, 3.0f);
+        ImGui::SliderFloat("Depth threshold", &g.nprDepthThreshold, 0.01f, 1.0f);
+        ImGui::SliderFloat("Normal threshold", &g.nprNormalThreshold, 0.1f, 3.0f);
+        ImGui::SliderFloat("Color threshold", &g.nprLumaThreshold, 0.05f, 2.0f);
+    }
+
+    if (ImGui::CollapsingHeader("FXAA")) {
+        ImGui::Checkbox("Enable##fxaa", &g.fxaaEnabled);
+        ImGui::Checkbox("Highlight processed edges", &g.fxaaShowEdges);
+        ImGui::SliderFloat("Edge threshold min", &g.fxaaEdgeMin, 0.0f, 0.1f, "%.4f");
+        ImGui::SliderFloat("Edge threshold max", &g.fxaaEdgeMax, 0.03f, 0.5f, "%.4f");
+        ImGui::SliderFloat("Subpixel quality", &g.fxaaSubpixel, 0.0f, 1.0f);
+    }
 
     if (ImGui::Button("Reload shaders"))
         loadShaders();
@@ -403,7 +772,8 @@ static void on_gui() {
 // ============================================================================
 // Command line screenshot (handy for the report):
 //   main.exe --capture shot.ppm [--mode N] [--no-normal-map] [--no-bloom] [--frames K]
-//            [--eye x,y,z] [--center x,y,z]
+//            [--eye x,y,z] [--center x,y,z] [--no-fxaa] [--npr] [--edge-mode 1|2]
+//            [--no-volumetric] [--no-area-light] [--no-shadows]
 // Renders K frames (default 5), saves the window as a binary PPM and exits.
 // ============================================================================
 struct CaptureOptions {
@@ -436,6 +806,14 @@ static CaptureOptions parseArgs(int argc, char** argv) {
         else if (a == "--mode" && i + 1 < argc) g.displayMode = std::atoi(argv[++i]);
         else if (a == "--no-normal-map") g.normalMapping = false;
         else if (a == "--no-bloom") g.bloomEnabled = false;
+        else if (a == "--no-fxaa") g.fxaaEnabled = false;
+        else if (a == "--npr") g.nprEnabled = true;
+        else if (a == "--edge-mode" && i + 1 < argc) g.nprEdgeMode = std::atoi(argv[++i]);
+        else if (a == "--no-volumetric") g.volumetricEnabled = false;
+        else if (a == "--no-ssao") g.ssaoEnabled = false;
+        else if (a == "--no-ssr") g.ssrEnabled = false;
+        else if (a == "--no-area-light") g.areaLightEnabled = false;
+        else if (a == "--no-shadows") g.dirShadowEnabled = g.pointShadowEnabled = false;
         else if ((a == "--eye" || a == "--center") && i + 1 < argc) {
             glm::vec3 v;
             if (sscanf(argv[++i], "%f,%f,%f", &v.x, &v.y, &v.z) == 3)

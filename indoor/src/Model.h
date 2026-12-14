@@ -50,4 +50,5 @@ class Model {
 
     // Procedural unit UV-sphere (radius 1), one mesh + one material.
     static Model makeSphere(int stacks = 32, int slices = 64);
+    static Model makeQuad();
 };

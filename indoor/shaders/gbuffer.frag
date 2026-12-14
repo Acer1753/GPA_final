@@ -17,6 +17,7 @@ uniform vec3 uKd;
 uniform vec3 uKs;
 uniform float uNs;
 uniform vec3 uEmissive;
+uniform bool uEmissiveFrontOnly;
 
 uniform bool uHasDiffuseMap;
 uniform sampler2D uDiffuseMap;
@@ -54,5 +55,5 @@ void main() {
     gAmbient = vec4(uKa * diffuse, 1.0);
     gDiffuse = vec4(diffuse, 1.0);
     gSpecular = vec4(uKs, uNs);
-    gEmissive = vec4(uEmissive, 1.0);
+    gEmissive = vec4((uEmissiveFrontOnly && !gl_FrontFacing) ? vec3(0.0) : uEmissive, 1.0);
 }
