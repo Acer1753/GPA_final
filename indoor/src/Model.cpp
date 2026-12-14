@@ -246,3 +246,22 @@ Model Model::makeSphere(int stacks, int slices) {
     m.materials.push_back(Material{});
     return m;
 }
+
+Model Model::makeQuad() {
+    const glm::vec3 n(0.0f, 0.0f, 1.0f);
+    const glm::vec4 t(1.0f, 0.0f, 0.0f, 1.0f);
+    std::vector<Vertex> vertices = {
+        {{-0.5f, -0.5f, 0.0f}, n, {0.0f, 0.0f}, t},
+        {{0.5f, -0.5f, 0.0f}, n, {1.0f, 0.0f}, t},
+        {{0.5f, 0.5f, 0.0f}, n, {1.0f, 1.0f}, t},
+        {{-0.5f, 0.5f, 0.0f}, n, {0.0f, 1.0f}, t},
+    };
+    std::vector<unsigned> indices = {0, 1, 2, 0, 2, 3};
+
+    Model m;
+    Mesh mesh;
+    mesh.upload(vertices, indices);
+    m.meshes.push_back(mesh);
+    m.materials.push_back(Material{});
+    return m;
+}

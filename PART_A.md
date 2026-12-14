@@ -33,8 +33,9 @@
 
 ### 每一幀的流程（`main.cpp` 的 `renderFrame`）
 ```
-geometryPass -> [TODO(B) shadow maps] -> lightingPass -> [TODO SSAO/SSR/NPR] -> bloom -> compositePass -> [TODO FXAA]
+shadowPasses -> geometryPass -> SSAO -> lightingPass -> SSR -> volumetric -> bloom -> compositePass -> NPR edges -> FXAA
 ```
+（B 的部分已完成，見 `PART_B.md`。）
 
 ### G-buffer layout（`GBuffer.h`）
 | attachment | 變數 | 格式 | 內容 |

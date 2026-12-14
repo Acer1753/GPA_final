@@ -94,6 +94,13 @@ namespace {
         //          same 6 G-buffer outputs as shaders/deferred/gbuffer_mesh.frag.
     }
 
+    void drawShadowCasters(MyTerrain* terrain, INANOA::MyCameraManager* cameras) {
+        DirectionalShadow& sh = g_pipeline.shadow;
+        sh.drawTerrain(terrain->sceneObject());
+        sh.drawModel(g_airplane, cameras->airplaneModelMatrix());
+        sh.drawModel(g_magicStone, glm::translate(glm::mat4(1.0f), kMagicStonePosition));
+    }
+
     void drawFrustumForward(ViewFrustumSceneObject* frustum, const ViewParams& v) {
         defaultShaderProgram->useProgram();
         SceneManager* sm = SceneManager::Instance();
@@ -154,7 +161,22 @@ void outdoorGui(INANOA::MyCameraManager* cameras) {
         ImGui::SliderFloat("Firefly emissive", &g_fireflyEmissive, 0.0f, 20.0f);
     }
 
-    // TODO(B / C): add your own CollapsingHeader sections here.
+    if (ImGui::CollapsingHeader("Directional shadow", ImGuiTreeNodeFlags_DefaultOpen)) {
+        DirectionalShadow& sh = g_pipeline.shadow;
+        ImGui::Checkbox("Shadow", &sh.enabled);
+        static const int kSizes[] = {1024, 2048, 4096, 8192};
+        static const char* kSizeNames[] = {"1024", "2048", "4096", "8192"};
+        int sizeIndex = 0;
+        for (int i = 0; i < 4; i++)
+            if (kSizes[i] == sh.size)
+                sizeIndex = i;
+        if (ImGui::Combo("Map size", &sizeIndex, kSizeNames, 4))
+            sh.size = kSizes[sizeIndex];
+        ImGui::SliderFloat("Shadow distance", &sh.distance, 20.0f, 400.0f);
+        ImGui::SliderFloat("Depth bias", &sh.bias, 0.0f, 0.005f, "%.5f");
+        ImGui::SliderFloat("Normal offset", &sh.normalOffset, 0.0f, 1.0f);
+        ImGui::SliderInt("PCF radius", &sh.pcfRadius, 0, 3);
+    }
 }
 
 void outdoorDestroy() {}
@@ -183,6 +205,13 @@ void outdoorRender(MyTerrain* terrain, ViewFrustumSceneObject* frustum,
 
     const std::vector<int> visibleFireflies =
         Framework::visibleFireflies(player.proj * player.view);
+
+    if (g_pipeline.shadow.enabled) {
+        g_pipeline.shadow.fit(g_pipeline.settings.lightDir, player.view, player.proj);
+        g_pipeline.shadow.begin();
+        drawShadowCasters(terrain, cameras);
+        g_pipeline.shadow.end();
+    }
 
     // 1. geometry
     g_pipeline.beginGeometryPass();

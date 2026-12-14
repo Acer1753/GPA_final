@@ -13,6 +13,11 @@ uniform bool uToneMapping;
 uniform float uExposure;
 uniform bool uGamma;
 
+uniform sampler2D uVolumetric;
+uniform bool uVolumetricEnabled;
+uniform float uVolumetricWeight;
+uniform sampler2D uDebug;
+
 uniform sampler2D gPosition;
 uniform sampler2D gNormal;
 uniform sampler2D gAmbient;
@@ -43,10 +48,16 @@ void main() {
         c = texture(gEmissive, vUV).rgb;
     } else if (uDisplayMode == 7) {
         c = texture(uBloom, vUV).rgb * uBloomStrength;
+    } else if (uDisplayMode == 8 || uDisplayMode == 11) {
+        c = vec3(texture(uDebug, vUV).r);
+    } else if (uDisplayMode == 9 || uDisplayMode == 10 || uDisplayMode == 12) {
+        c = texture(uDebug, vUV).rgb;
     } else {
         c = texture(uScene, vUV).rgb;
         if (uBloomEnabled)
             c += texture(uBloom, vUV).rgb * uBloomStrength;
+        if (uVolumetricEnabled)
+            c += texture(uVolumetric, vUV).rgb * uVolumetricWeight;
         if (uToneMapping)
             c = vec3(1.0) - exp(-c * uExposure);
         if (uGamma)

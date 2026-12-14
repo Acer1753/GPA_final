@@ -9,5 +9,4 @@ imgui.ini
 CMakeSettings.json
 
 # Big files from the course zip: copy them in locally (see README.md)
-*/assets/
 */builder/external/

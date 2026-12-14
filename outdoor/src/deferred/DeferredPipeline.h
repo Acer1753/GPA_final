@@ -12,6 +12,7 @@
 // objects (e.g. the player frustum lines) can be drawn on top with depth testing.
 
 #include "Bloom.h"
+#include "DirectionalShadow.h"
 #include "GBuffer.h"
 #include "GLUtil.h"
 #include "Model.h"
@@ -58,6 +59,7 @@ class DeferredPipeline {
   public:
     DeferredSettings settings;
     Bloom bloom;
+    DirectionalShadow shadow;
 
     bool init();
     void resize(int w, int h);

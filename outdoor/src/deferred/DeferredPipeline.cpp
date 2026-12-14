@@ -27,6 +27,7 @@ bool DeferredPipeline::init() {
     ok = m_compositeProgram.load("shaders/deferred/fullscreen.vert",
                                  "shaders/deferred/composite.frag") && ok;
     ok = bloom.init() && ok;
+    ok = shadow.init() && ok;
     if (!ok)
         return false;
 
@@ -133,7 +134,14 @@ void DeferredPipeline::lightingPass(const ViewParams& v) {
     p.set("uId", settings.Id);
     p.set("uIs", settings.Is);
     p.set("uFogEnabled", settings.fog);
+    glBindTextureUnit(6, shadow.depthTexture());
+    p.set("uShadowEnabled", shadow.enabled);
+    p.set("uLightViewProj", shadow.lightViewProj());
+    p.set("uShadowBias", shadow.bias);
+    p.set("uShadowNormalOffset", shadow.normalOffset);
+    p.set("uShadowPcfRadius", shadow.pcfRadius);
     glutil::drawFullscreenTriangle();
+    glBindTextureUnit(6, 0);
 
     glDepthMask(GL_TRUE);
     glEnable(GL_DEPTH_TEST);

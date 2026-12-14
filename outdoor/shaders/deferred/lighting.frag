@@ -17,10 +17,33 @@ uniform vec3 uId;
 uniform vec3 uIs;
 uniform bool uFogEnabled;
 
+layout(binding = 6) uniform sampler2DShadow uShadowMap;
+uniform bool uShadowEnabled;
+uniform mat4 uLightViewProj;
+uniform float uShadowBias;
+uniform float uShadowNormalOffset;
+uniform int uShadowPcfRadius;
+
 // ---------------------------------------------------------------------------
-// TODO(cascade shadow map): return 1.0 = lit, 0.0 = in shadow.
 float directionalShadow(vec3 worldPos, vec3 N) {
-    return 1.0;
+    if (!uShadowEnabled)
+        return 1.0;
+    float NdotL = clamp(dot(N, uLightDir), 0.0, 1.0);
+    vec3 offsetPos = worldPos + N * uShadowNormalOffset * (1.0 - NdotL);
+    vec4 clip = uLightViewProj * vec4(offsetPos, 1.0);
+    vec3 coord = clip.xyz / clip.w * 0.5 + 0.5;
+    if (coord.z > 1.0 || any(lessThan(coord.xy, vec2(0.0))) || any(greaterThan(coord.xy, vec2(1.0))))
+        return 1.0;
+    float slopeBias = uShadowBias * (1.0 + 2.0 * (1.0 - NdotL));
+    vec2 texel = 1.0 / vec2(textureSize(uShadowMap, 0));
+    float lit = 0.0;
+    int count = 0;
+    for (int y = -uShadowPcfRadius; y <= uShadowPcfRadius; y++)
+        for (int x = -uShadowPcfRadius; x <= uShadowPcfRadius; x++) {
+            lit += texture(uShadowMap, vec3(coord.xy + vec2(x, y) * texel, coord.z - slopeBias));
+            count++;
+        }
+    return lit / float(count);
 }
 
 // TODO(firefly point lights): add the contribution of the visible fireflies here.
